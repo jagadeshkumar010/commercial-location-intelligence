@@ -1433,8 +1433,9 @@ st.caption(
 with tabs[6]:
     st.subheader("Select a location and discover suitable retail businesses")
     st.markdown(
-        "Search for an address, enter coordinates, or click on the map. "
-        "The application will query OpenStreetMap for mapped businesses, "
+        "Search for an address, enter latitude/longitude coordinates, or "
+        "double-click the map to choose the proposed retail site. The "
+        "application will query OpenStreetMap for mapped businesses, "
         "buildings, amenities and transit features in the selected catchment."
     )
 
@@ -1446,7 +1447,7 @@ with tabs[6]:
     else:
         mode = st.radio(
             "Choose location method",
-            ["Search address / locality", "Enter coordinates", "Click on map"],
+            ["Search address / locality", "Enter coordinates", "Double-click on map"],
             horizontal=True,
             key="retail_location_method",
         )
@@ -1488,10 +1489,14 @@ with tabs[6]:
                 st.session_state.retail_label = "User-entered coordinates"
 
         else:
-            st.info("Click the map to set the proposed retail site.")
+            st.info(
+                "Double-click the map at the exact site you want to analyse. "
+                "Map double-click zoom is disabled so the location can be selected."
+            )
             click_map = folium.Map(
                 location=[st.session_state.retail_lat, st.session_state.retail_lon],
                 zoom_start=13,
+                doubleClickZoom=False,
             )
             folium.Marker(
                 [st.session_state.retail_lat, st.session_state.retail_lon],
@@ -1499,19 +1504,22 @@ with tabs[6]:
                 icon=folium.Icon(color="red"),
             ).add_to(click_map)
             event = st_folium(
-                click_map, height=420, width=None,
-                key="retail_site_click_map"
+                click_map,
+                height=460,
+                width=None,
+                key="retail_site_click_map",
+                returned_objects=["last_clicked"],
             )
             if event and event.get("last_clicked"):
                 point = event["last_clicked"]
                 st.session_state.retail_lat = float(point["lat"])
                 st.session_state.retail_lon = float(point["lng"])
-                st.session_state.retail_label = "Selected by map click"
+                st.session_state.retail_label = "Selected on map"
 
         selected_lat = float(st.session_state.retail_lat)
         selected_lon = float(st.session_state.retail_lon)
         st.write(f"**Selected location:** {st.session_state.retail_label}")
-        st.write(f"**Coordinates:** {selected_lat:.6f}, {selected_lon:.6f}")
+        st.write(f"**Coordinates (latitude, longitude):** {selected_lat:.6f}, {selected_lon:.6f}")
 
         radius = st.select_slider(
             "Analysis catchment radius",
