@@ -886,6 +886,7 @@ with tabs[1]:
         "Synthetic mode maps demonstration coordinates."
     )
 
+    
     archetype_summary = (
         ranked_df.groupby("market_archetype", as_index=False)
         .agg(
@@ -897,11 +898,13 @@ with tabs[1]:
     )
 
     st.subheader("Market archetype summary")
-        st.dataframe(
+
+    st.dataframe(
         archetype_summary,
         use_container_width=True,
         hide_index=True,
     )
+
 
 
 # 3. SVI ranking and deterministic stress test
