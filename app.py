@@ -414,5 +414,114 @@ def greedy_route(df: pd.DataFrame, depot_lat: float, depot_lon: float):
 
     return pd.DataFrame(route_rows), total_distance
 
+            gdf[col] = ""
+        gdf[col] = gdf[col].fillna("").astype(str)
+        keep.append(col)
+    return pd.DataFrame(gdf[keep]).reset_index(drop=True)
+
+
+def analyse_retail_categories(pois: pd.DataFrame) -> pd.DataFrame:
+    if pois.empty:
+        raise ValueError("No OpenStreetMap features found in this catchment.")
+
+    residential = int(pois["building"].isin(
+        ["residential", "apartments", "house"]
+    ).sum())
+    commercial = int(pois["building"].isin(["commercial", "retail"]).sum())
+    schools = int(pois["amenity"].isin(
+        ["school", "college", "university"]
+    ).sum())
+    health = int(pois["amenity"].isin(
+        ["hospital", "clinic", "doctors", "pharmacy"]
+    ).sum())
+    banks = int(pois["amenity"].isin(["bank", "atm"]).sum())
+    transit = int((
+        pois["public_transport"].ne("")
+        | pois["highway"].eq("bus_stop")
+        | pois["amenity"].eq("bus_station")
+    ).sum())
+
+    residential_score = float(np.clip(22 * np.log1p(residential), 0, 100))
+    anchor_count = schools + health + banks
+    anchor_score = float(np.clip(18 * np.log1p(anchor_count), 0, 100))
+    transit_score = float(np.clip(28 * np.log1p(transit), 0, 100))
+    access_score = float(np.clip(
+        0.55 * anchor_score + 0.45 * transit_score, 0, 100
+    ))
+
+    rows = []
+    for category, cfg in RETAIL_CATEGORIES.items():
+        direct = (
+            pois["shop"].isin(cfg["shop"])
+            | pois["amenity"].isin(cfg["amenity"])
+        )
+        competitor_count = int(direct.sum())
+        competition_opportunity = float(
+            100 * np.exp(-competitor_count / 4.0)
+        )
+
+        if category in ["Kirana / Daily Needs", "Pharmacy & Personal Care"]:
+            demand_score = 0.72 * residential_score + 0.28 * anchor_score
+        elif category in ["Quick-Service Restaurant (QSR)", "Cafe & Bakery"]:
+            demand_score = 0.62 * residential_score + 0.38 * access_score
+        elif category == "Specialty Apparel":
+            demand_score = 0.45 * residential_score + 0.35 * min(100, commercial * 8) + 0.20 * access_score
+        elif category == "Books & Stationery":
+            demand_score = 0.45 * residential_score + 0.55 * min(100, schools * 18)
+        elif category == "Salon & Beauty":
+            demand_score = 0.72 * residential_score + 0.28 * min(100, commercial * 8)
+        else:
+            demand_score = 0.55 * residential_score + 0.45 * min(100, commercial * 8)
+
+        demand_score = float(np.clip(demand_score, 0, 100))
+        w = cfg["weights"]
+        score = (
+            w["w1"] * demand_score
+            + w["w2"] * competition_opportunity
+            + w["w3"] * access_score
+        ) / (w["w1"] + w["w2"] + w["w3"])
+
+        rows.append({
+            "Retail business": category,
+            "Opportunity score": round(float(np.clip(score, 0, 100)), 1),
+            "Mapped direct competitors": competitor_count,
+            "Demand proxy score": round(demand_score, 1),
+            "Accessibility score": round(access_score, 1),
+            "Competition opportunity score": round(competition_opportunity, 1),
+            "Description": cfg["description"],
+        })
+
+    return pd.DataFrame(rows).sort_values(
+        "Opportunity score", ascending=False
+    ).reset_index(drop=True)
+
+
+def build_location_map(lat: float, lon: float, radius_m: int,
+                       pois: pd.DataFrame | None = None):
+    m = folium.Map(location=[lat, lon], zoom_start=15, control_scale=True)
+    folium.Marker(
+        [lat, lon], tooltip="Selected business location",
+        icon=folium.Icon(color="red", icon="map-marker")
+    ).add_to(m)
+    folium.Circle(
+        [lat, lon], radius=radius_m, color="#2563eb",
+        fill=True, fill_opacity=0.08,
+        tooltip=f"{radius_m} metre catchment"
+    ).add_to(m)
+    if pois is not None and not pois.empty:
+        for _, row in pois.nsmallest(250, "distance_m").iterrows():
+            label = (
+                row.get("name", "") or row.get("shop", "")
+                or row.get("amenity", "") or row.get("building", "")
+                or "Mapped feature"
+            )
+            folium.CircleMarker(
+                [float(row["lat"]), float(row["lon"])],
+                radius=3, color="#2563eb", fill=True,
+                fill_opacity=0.65,
+                tooltip=f"{label} · {row['distance_m']:.0f} m"
+            ).add_to(m)
+    return m
+
 
 
