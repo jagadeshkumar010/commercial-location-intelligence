@@ -985,6 +985,223 @@ ranked_df = scored_df.sort_values(
     "svi_score", ascending=False
 ).reset_index(drop=True)
 
+# ---------------------------------------------------------------------
+# Main-page location intelligence: OpenStreetMap + business selection + SVI
+# ---------------------------------------------------------------------
+st.divider()
+st.header("🌍 Select a business location and assess its viability")
+st.write(
+    "The OpenStreetMap view is the starting point of this dashboard. "
+    "Choose a business category, enter coordinates or double-click the map, "
+    "then calculate a category-specific Site Viability Index (SVI)."
+)
+
+if "home_map_lat" not in st.session_state:
+    st.session_state.home_map_lat = float(base_df["lat"].median())
+if "home_map_lon" not in st.session_state:
+    st.session_state.home_map_lon = float(base_df["lon"].median())
+if "home_map_label" not in st.session_state:
+    st.session_state.home_map_label = "Initial map centre from study data"
+
+home_left, home_right = st.columns([1.65, 1])
+with home_right:
+    selected_business = st.selectbox(
+        "Select type of business",
+        list(RETAIL_CATEGORIES.keys()),
+        key="home_business_category",
+    )
+    st.caption(RETAIL_CATEGORIES[selected_business]["description"])
+
+    location_method = st.radio(
+        "Choose how to set the proposed location",
+        ["Double-click on map", "Enter coordinates"],
+        key="home_location_method",
+    )
+
+    if location_method == "Enter coordinates":
+        home_lat = st.number_input(
+            "Latitude",
+            min_value=-90.0,
+            max_value=90.0,
+            value=float(st.session_state.home_map_lat),
+            format="%.6f",
+            key="home_lat_input",
+        )
+        home_lon = st.number_input(
+            "Longitude",
+            min_value=-180.0,
+            max_value=180.0,
+            value=float(st.session_state.home_map_lon),
+            format="%.6f",
+            key="home_lon_input",
+        )
+        if st.button("Set selected coordinates", key="home_set_coordinates"):
+            st.session_state.home_map_lat = float(home_lat)
+            st.session_state.home_map_lon = float(home_lon)
+            st.session_state.home_map_label = "Manually entered coordinates"
+            st.rerun()
+
+    home_radius = st.select_slider(
+        "Catchment radius",
+        options=[250, 500, 750, 1000, 1500, 2000],
+        value=500,
+        format_func=lambda value: f"{value:,} m",
+        key="home_analysis_radius",
+    )
+
+    st.write(
+        f"**Selected coordinates:** "
+        f"{st.session_state.home_map_lat:.6f}, "
+        f"{st.session_state.home_map_lon:.6f}"
+    )
+    st.caption(st.session_state.home_map_label)
+
+with home_left:
+    if FOLIUM_AVAILABLE:
+        home_map = folium.Map(
+            location=[
+                st.session_state.home_map_lat,
+                st.session_state.home_map_lon,
+            ],
+            zoom_start=14,
+            tiles="OpenStreetMap",
+            doubleClickZoom=False,
+            control_scale=True,
+        )
+        folium.Marker(
+            [
+                st.session_state.home_map_lat,
+                st.session_state.home_map_lon,
+            ],
+            tooltip="Proposed business location",
+            icon=folium.Icon(color="red", icon="商", prefix="fa"),
+        ).add_to(home_map)
+        folium.Circle(
+            [
+                st.session_state.home_map_lat,
+                st.session_state.home_map_lon,
+            ],
+            radius=int(home_radius),
+            color="blue",
+            fill=True,
+            fill_opacity=0.08,
+            tooltip=f"{home_radius} metre analysis catchment",
+        ).add_to(home_map)
+        home_map_event = st_folium(
+            home_map,
+            height=540,
+            width=None,
+            key="home_openstreetmap",
+            returned_objects=["last_clicked"],
+        )
+        if home_map_event and home_map_event.get("last_clicked"):
+            clicked = home_map_event["last_clicked"]
+            new_lat = float(clicked["lat"])
+            new_lon = float(clicked["lng"])
+            if (
+                abs(new_lat - st.session_state.home_map_lat) > 0.000001
+                or abs(new_lon - st.session_state.home_map_lon) > 0.000001
+            ):
+                st.session_state.home_map_lat = new_lat
+                st.session_state.home_map_lon = new_lon
+                st.session_state.home_map_label = "Selected directly on OpenStreetMap"
+                st.rerun()
+    else:
+        st.error(
+            "The interactive map needs folium and streamlit-folium. "
+            "Install them from requirements.txt and reboot the app."
+        )
+
+if st.button(
+    "Analyse selected business location and calculate SVI",
+    type="primary",
+    key="home_run_location_svi",
+):
+    chosen_lat = float(st.session_state.home_map_lat)
+    chosen_lon = float(st.session_state.home_map_lon)
+    category_weights = RETAIL_CATEGORIES[selected_business]["weights"]
+
+    # Calculate category-specific SVI for the candidate-site dataset, then
+    # identify the candidate nearest to the point selected on the map.
+    category_scored = compute_svi(
+        run_clustering(base_df),
+        category_weights,
+        rent_shock_pct=rent_shock,
+        demand_shock_pct=demand_shock,
+        extra_competitors_250m=additional_competitors,
+    )
+    distance_km = np.sqrt(
+        ((category_scored["lat"] - chosen_lat) * 111.0) ** 2
+        + (
+            (category_scored["lon"] - chosen_lon)
+            * 111.0
+            * math.cos(math.radians(chosen_lat))
+        ) ** 2
+    )
+    nearest_index = distance_km.idxmin()
+    nearest_candidate = category_scored.loc[nearest_index].copy()
+    st.session_state.home_selected_svi = float(nearest_candidate["svi_score"])
+    st.session_state.home_selected_risk = str(nearest_candidate["risk_tier"])
+    st.session_state.home_nearest_distance = float(distance_km.loc[nearest_index])
+    st.session_state.home_selected_category = selected_business
+    st.session_state.home_selected_candidate = nearest_candidate.to_dict()
+
+    if OSMNX_AVAILABLE:
+        try:
+            with st.spinner("Checking OpenStreetMap features in the selected catchment..."):
+                home_pois = fetch_selected_location_pois(
+                    chosen_lat, chosen_lon, int(home_radius)
+                )
+            st.session_state.home_selected_poi_count = int(len(home_pois))
+            if not home_pois.empty:
+                home_recommendations = analyse_retail_categories(home_pois)
+                selected_rows = home_recommendations.loc[
+                    home_recommendations["Retail business"] == selected_business
+                ]
+                st.session_state.home_category_opportunity = (
+                    float(selected_rows.iloc[0]["Opportunity score"])
+                    if not selected_rows.empty else None
+                )
+            else:
+                st.session_state.home_category_opportunity = None
+        except Exception as map_error:
+            st.session_state.home_osm_error = str(map_error)
+            st.session_state.home_selected_poi_count = None
+    else:
+        st.session_state.home_selected_poi_count = None
+        st.session_state.home_category_opportunity = None
+
+if "home_selected_svi" in st.session_state:
+    st.subheader("Selected location assessment")
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Category-specific SVI", f"{st.session_state.home_selected_svi:.1f}/100")
+    m2.metric("SVI risk / viability tier", st.session_state.home_selected_risk)
+    m3.metric(
+        "Nearest candidate distance",
+        f"{st.session_state.home_nearest_distance:.2f} km",
+    )
+    st.caption(
+        f"Business category assessed: {st.session_state.home_selected_category}. "
+        "SVI is calculated from the nearest candidate in the study dataset; "
+        "it is not a direct measurement of the exact map point."
+    )
+    if st.session_state.get("home_selected_poi_count") is not None:
+        st.metric(
+            "OpenStreetMap mapped features in catchment",
+            f"{st.session_state.home_selected_poi_count:,}",
+        )
+    if st.session_state.get("home_category_opportunity") is not None:
+        st.metric(
+            f"{st.session_state.home_selected_category} OSM opportunity score",
+            f"{st.session_state.home_category_opportunity:.1f}/100",
+        )
+    if st.session_state.get("home_osm_error"):
+        st.warning(
+            "SVI was calculated from the study candidate dataset, but the "
+            "OpenStreetMap POI query failed: "
+            + st.session_state.home_osm_error
+        )
+
 top_site = ranked_df.iloc[0]
 
 # KPIs
