@@ -184,4 +184,124 @@ def make_excel_bytes(frame: pd.DataFrame, risk_summary: pd.DataFrame) -> bytes:
         risk_summary.to_excel(writer, index=False, sheet_name="Risk Summary")
     return output.getvalue()
 
+    Sample walk-network nodes and count nearby mapped POIs.
+    Population, rent and demand are modeled proxies, not OSM observations.
+    """
+    if not OSMNX_AVAILABLE:
+        raise RuntimeError("OSMnx is not installed.")
+
+    ox.settings.timeout = 180
+    ox.settings.use_cache = True
+
+    graph = ox.graph_from_place(place, network_type="walk", simplify=True)
+    nodes = ox.graph_to_gdfs(graph, edges=False).reset_index()
+    nodes = nodes.dropna(subset=["y", "x"])
+
+    if nodes.empty:
+        raise RuntimeError("No walk-network nodes were returned.")
+
+    nodes = nodes.sample(min(n_nodes, len(nodes)), random_state=42).reset_index(drop=True)
+    nodes = nodes.rename(columns={"y": "lat", "x": "lon"})
+    nodes["node_id"] = [f"OSM_{i + 1:03d}" for i in range(len(nodes))]
+
+    tags = {
+        "shop": True,
+        "amenity": [
+            "restaurant", "cafe", "pharmacy", "school", "university",
+            "hospital", "clinic", "bank", "bus_station", "library",
+        ],
+        "leisure": ["park", "garden"],
+        "public_transport": True,
+    }
+
+    try:
+        pois = ox.features_from_place(place, tags=tags).reset_index()
+    except Exception as exc:
+        raise RuntimeError(f"OSM POI query failed: {exc}") from exc
+
+    if pois.empty:
+        raise RuntimeError("OSM returned no POIs for this place.")
+
+    pois = pois[pois.geometry.notna()].copy()
+    points = pois.geometry.representative_point()
+    pois["poi_lat"] = points.y
+    pois["poi_lon"] = points.x
+
+    shop_mask = pois.get(
+        "shop", pd.Series(index=pois.index, dtype=object)
+    ).notna()
+
+    amenity = pois.get(
+        "amenity", pd.Series(index=pois.index, dtype=object)
+    ).fillna("")
+
+    leisure = pois.get(
+        "leisure", pd.Series(index=pois.index, dtype=object)
+    ).fillna("")
+
+    public_transport = pois.get(
+        "public_transport", pd.Series(index=pois.index, dtype=object)
+    )
+
+    transit_mask = amenity.eq("bus_station") | public_transport.notna()
+    anchor_mask = (
+        amenity.isin(["school", "university", "hospital", "clinic", "bank", "library"])
+        | leisure.isin(["park", "garden"])
+    )
+
+    rng = np.random.default_rng(42)
+    records = []
+
+    for _, node in nodes.iterrows():
+        distances = haversine_m(
+            node.lat, node.lon, pois.poi_lat.to_numpy(), pois.poi_lon.to_numpy()
+        )
+        shop_values = shop_mask.to_numpy()
+        anchor_values = anchor_mask.to_numpy()
+        transit_values = transit_mask.to_numpy()
+
+        transit_distances = distances[transit_values]
+        anchor_distances = distances[anchor_values]
+
+        nearest_transit = (
+            float(np.min(transit_distances))
+            if len(transit_distances) else 1000.0
+        )
+
+        nearby_anchors = anchor_distances[anchor_distances <= 2000]
+        access = gaussian_accessibility(nearby_anchors, sigma_m=500)
+
+        # These are transparent modeled proxies, not census or transaction records.
+        pop_proxy = float(np.clip(
+            5000 + 9000 * access / max(1, len(anchor_distances))
+            + rng.normal(0, 700),
+            1500, 30000,
+        ))
+
+        records.append({
+            "node_id": node.node_id,
+            "ward_morphology": "OSM street-network sample",
+            "lat": float(node.lat),
+            "lon": float(node.lon),
+            "pop_density": pop_proxy,
+            "competitors_250m": int(np.sum(shop_values & (distances <= 250))),
+            "competitors_500m": int(np.sum(shop_values & (distances <= 500))),
+            "anchors_500m": int(np.sum(anchor_values & (distances <= 500))),
+            "transit_dist_m": nearest_transit,
+            "accessibility_score": access,
+            "pred_daily_demand": float(np.clip(
+                pop_proxy * 0.018 /
+                (1 + np.sum(shop_values & (distances <= 500)) * 0.025),
+                40, 800,
+            )),
+            "monthly_rent_inr": float(np.clip(
+                18000 + pop_proxy * 1.6, 12000, 100000
+            )),
+            "data_source": (
+                "OpenStreetMap POIs + modeled population/rent/demand proxies"
+            ),
+        })
+
+    return pd.DataFrame(records)
+
 
