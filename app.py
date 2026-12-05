@@ -30,6 +30,44 @@ except Exception:
     ox = None
     OSMNX_AVAILABLE = False
 
+
+# Public Overpass instances are independent services. If one is unavailable,
+# try another rather than failing the entire location analysis.
+OVERPASS_ENDPOINTS = [
+    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.nchc.org.tw/api/interpreter",
+]
+
+
+def _osm_query_with_fallback(query_function):
+    """
+    Run an OSMnx query against several public Overpass instances.
+    Returns the first successful result; raises a readable error if all fail.
+    """
+    if not OSMNX_AVAILABLE:
+        raise RuntimeError("OSMnx is not installed. Add osmnx to requirements.txt.")
+
+    ox.settings.timeout = 90
+    ox.settings.use_cache = True
+    errors = []
+
+    for endpoint in OVERPASS_ENDPOINTS:
+        try:
+            # OSMnx reads this setting when it builds the Overpass request.
+            ox.settings.overpass_url = endpoint
+            result = query_function()
+            return result
+        except Exception as exc:
+            errors.append(f"{endpoint}: {type(exc).__name__}: {exc}")
+
+    details = "\\n".join(errors)
+    raise RuntimeError(
+        "All configured OpenStreetMap Overpass servers failed. "
+        "This is usually a temporary public-server/network issue, not an "
+        "invalid coordinate. Please retry later. Attempts:\\n" + details
+    )
+
 try:
     from statsmodels.tsa.arima.model import ARIMA
     STATSMODELS_AVAILABLE = True
@@ -284,10 +322,9 @@ def fetch_osm_candidates(place: str, n_nodes: int = 350) -> pd.DataFrame:
         "public_transport": True,
     }
 
-    try:
-        pois = ox.features_from_place(place, tags=tags).reset_index()
-    except Exception as exc:
-        raise RuntimeError(f"OSM POI query failed: {exc}") from exc
+    pois = _osm_query_with_fallback(
+        lambda: ox.features_from_place(place, tags=tags)
+    ).reset_index()
 
     if pois.empty:
         raise RuntimeError("OSM returned no POIs for this place.")
@@ -680,12 +717,18 @@ def fetch_selected_location_pois(lat: float, lon: float, radius_m: int):
         "public_transport": True,
         "highway": ["bus_stop"],
     }
-    ox.settings.timeout = 180
-    ox.settings.use_cache = True
-    try:
-        gdf = ox.features_from_point((lat, lon), tags=tags, dist=radius_m)
-    except AttributeError:
-        gdf = ox.geometries_from_point((lat, lon), tags=tags, dist=radius_m)
+    def _query_selected_point():
+        try:
+            return ox.features_from_point(
+                (lat, lon), tags=tags, dist=radius_m
+            )
+        except AttributeError:
+            # Compatibility with older OSMnx releases.
+            return ox.geometries_from_point(
+                (lat, lon), tags=tags, dist=radius_m
+            )
+
+    gdf = _osm_query_with_fallback(_query_selected_point)
     if gdf is None or gdf.empty:
         return pd.DataFrame(columns=[
             "lat", "lon", "distance_m", "shop", "amenity", "building",
@@ -1198,7 +1241,10 @@ if "home_selected_svi" in st.session_state:
     if st.session_state.get("home_osm_error"):
         st.warning(
             "SVI was calculated from the study candidate dataset, but the "
-            "OpenStreetMap POI query failed: "
+            "OpenStreetMap POI query is temporarily unavailable. "
+            "The SVI shown above is still calculated from the study candidate "
+            "dataset; live mapped-feature counts and OSM-based category "
+            "recommendations could not be refreshed. "
             + st.session_state.home_osm_error
         )
 
