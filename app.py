@@ -524,4 +524,120 @@ def build_location_map(lat: float, lon: float, radius_m: int,
     return m
 
 
+# Optional CSV override
+with st.expander("Upload your own candidate-site CSV (optional)"):
+    st.markdown(
+        "Required columns: `node_id, lat, lon, competitors_250m, "
+        "competitors_500m, anchors_500m, transit_dist_m, "
+        "accessibility_score, pred_daily_demand, monthly_rent_inr`."
+    )
+    csv_file = st.file_uploader(
+        "Upload candidate-site CSV", type=["csv"]
+    )
+
+    if csv_file is not None:
+        try:
+            uploaded_df = pd.read_csv(csv_file)
+            required_columns = [
+                "node_id", "lat", "lon", "competitors_250m",
+                "competitors_500m", "anchors_500m", "transit_dist_m",
+                "accessibility_score", "pred_daily_demand",
+                "monthly_rent_inr",
+            ]
+            missing_columns = [
+                column for column in required_columns
+                if column not in uploaded_df.columns
+            ]
+
+            if missing_columns:
+                st.error(
+                    "Missing required columns: "
+                    + ", ".join(missing_columns)
+                )
+            else:
+                if "pop_density" not in uploaded_df.columns:
+                    uploaded_df["pop_density"] = 8000
+                if "ward_morphology" not in uploaded_df.columns:
+                    uploaded_df["ward_morphology"] = "Uploaded data"
+                uploaded_df["data_source"] = "User-uploaded CSV"
+                base_df = uploaded_df.copy()
+                st.success(
+                    f"Loaded {len(base_df)} uploaded candidate records."
+                )
+        except Exception as error:
+            st.error(f"CSV could not be read: {error}")
+
+
+# Validate minimum rows and required numeric fields
+if len(base_df) < 2:
+    st.error("At least two valid candidate-site records are required.")
+    st.stop()
+
+numeric_columns = [
+    "lat", "lon", "pop_density", "competitors_250m",
+    "competitors_500m", "anchors_500m", "transit_dist_m",
+    "accessibility_score", "pred_daily_demand", "monthly_rent_inr",
+]
+
+for column in numeric_columns:
+    base_df[column] = pd.to_numeric(base_df[column], errors="coerce")
+
+base_df = base_df.dropna(subset=[
+    "lat", "lon", "competitors_500m",
+    "accessibility_score", "pred_daily_demand",
+]).copy()
+
+if len(base_df) < 2:
+    st.error("Not enough valid records after removing incomplete rows.")
+    st.stop()
+
+source_description = str(base_df["data_source"].iloc[0])
+
+st.info(
+    f"**Data provenance:** {source_description}. "
+    "Population, rent and demand are modeled proxies unless verified data "
+    "has been uploaded."
+)
+
+# Run analysis
+clustered_df = run_clustering(base_df)
+scored_df = compute_svi(
+    clustered_df,
+    weights,
+    rent_shock_pct=rent_shock,
+    demand_shock_pct=demand_shock,
+    extra_competitors_250m=additional_competitors,
+)
+scored_df = compute_rli(scored_df)
+
+ranked_df = scored_df.sort_values(
+    "svi_score", ascending=False
+).reset_index(drop=True)
+
+top_site = ranked_df.iloc[0]
+
+# KPIs
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Candidate sites", f"{len(ranked_df):,}")
+k2.metric("Average SVI", f"{ranked_df['svi_score'].mean():.1f}/100")
+k3.metric(
+    "High viability sites",
+    int(ranked_df["svi_score"].ge(75).sum()),
+)
+k4.metric(
+    "White-space candidates",
+    int(
+        ranked_df["market_archetype"]
+        .eq("High-Potential White Space").sum()
+    ),
+)
+
+st.success(
+    f"Top-ranked candidate: {top_site['node_id']} | "
+    f"SVI {top_site['svi_score']:.1f} | "
+    f"{top_site['risk_tier']} | "
+    f"{top_site['market_archetype']}"
+)
+
+
 
