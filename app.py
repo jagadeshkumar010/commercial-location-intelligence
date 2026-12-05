@@ -304,4 +304,115 @@ def make_excel_bytes(frame: pd.DataFrame, risk_summary: pd.DataFrame) -> bytes:
 
     return pd.DataFrame(records)
 
+        random_state=seed,
+        n_jobs=2,
+    )
+    model.fit(train[features], train["actual"])
+    prediction = model.predict(test[features])
+
+    result = pd.DataFrame({
+        "Date": test["date"].to_numpy(),
+        "Actual Demand (Demo)": test["actual"].to_numpy(),
+        "XGBoost Forecast": prediction,
+    })
+
+    metrics = {
+        "MAE": mean_absolute_error(test["actual"], prediction),
+        "RMSE": math.sqrt(mean_squared_error(test["actual"], prediction)),
+        "MAPE (%)": np.mean(
+            np.abs(
+                (test["actual"].to_numpy() - prediction)
+                / np.maximum(test["actual"].to_numpy(), 1)
+            )
+        ) * 100,
+        "R2": r2_score(test["actual"], prediction),
+    }
+
+    if STATSMODELS_AVAILABLE and len(train) >= 40:
+        try:
+            arima_model = ARIMA(
+                train["actual"], order=(2, 1, 2)
+            ).fit()
+            arima_prediction = np.asarray(
+                arima_model.forecast(steps=len(test))
+            )
+            result["ARIMA Forecast"] = arima_prediction
+            metrics["ARIMA MAE"] = mean_absolute_error(
+                test["actual"], arima_prediction
+            )
+            metrics["ARIMA RMSE"] = math.sqrt(
+                mean_squared_error(test["actual"], arima_prediction)
+            )
+            metrics["ARIMA MAPE (%)"] = np.mean(
+                np.abs(
+                    (test["actual"].to_numpy() - arima_prediction)
+                    / np.maximum(test["actual"].to_numpy(), 1)
+                )
+            ) * 100
+        except Exception:
+            pass
+
+    return result, metrics
+
+
+def monte_carlo(
+    df: pd.DataFrame,
+    weights: dict,
+    iterations: int = 1000,
+    seed: int = 42,
+) -> pd.DataFrame:
+    rng = np.random.default_rng(seed)
+    rows = []
+
+    for iteration in range(iterations):
+        rent_shock = rng.normal(25, 4)
+        demand_shock = rng.normal(-15, 3)
+        additional_rivals = int(np.clip(rng.poisson(2), 0, 5))
+
+        stressed = compute_svi(
+            df,
+            weights,
+            rent_shock_pct=rent_shock,
+            demand_shock_pct=demand_shock,
+            extra_competitors_250m=additional_rivals,
+        )
+
+        rows.append({
+            "iteration": iteration + 1,
+            "rent_shock_pct": rent_shock,
+            "demand_shock_pct": demand_shock,
+            "additional_competitors": additional_rivals,
+            "viable_nodes_pct": (
+                stressed["svi_score"].ge(55).mean() * 100
+            ),
+        })
+
+    return pd.DataFrame(rows)
+
+
+def greedy_route(df: pd.DataFrame, depot_lat: float, depot_lon: float):
+    """Nearest-neighbour straight-line route baseline, not a full road CVRP."""
+    remaining = df.copy().reset_index(drop=True)
+    route_rows = []
+    current_lat = depot_lat
+    current_lon = depot_lon
+    total_distance = 0.0
+
+    while len(remaining) > 0:
+        distances = haversine_m(
+            current_lat, current_lon,
+            remaining["lat"].to_numpy(),
+            remaining["lon"].to_numpy(),
+        )
+        chosen_index = int(np.argmin(distances))
+        chosen = remaining.iloc[chosen_index]
+        total_distance += float(distances[chosen_index])
+        route_rows.append(chosen.to_dict())
+        current_lat = float(chosen["lat"])
+        current_lon = float(chosen["lon"])
+        remaining = remaining.drop(index=chosen_index).reset_index(drop=True)
+
+    return pd.DataFrame(route_rows), total_distance
+
+
 
